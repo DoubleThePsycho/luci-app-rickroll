@@ -1,0 +1,64 @@
+#!/bin/sh
+# Print a JSON status document for the LuCI status panel. "enabled" is what was
+# asked for; the rest is what is actually the case, whether or not the last
+# change went through.
+
+. /usr/share/libubox/jshn.sh
+. "$(dirname "$0")/isolation.sh"
+
+STATE=/tmp/rickroll
+
+get() {
+	local v
+	v="$(uci -q get "rickroll.main.$1")"
+	[ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+ip="$(get ipaddr 192.168.253.1)"
+port="$(get portal_port 2080)"
+media="$(get media_path "")"
+prefix="${ip%.*}."
+
+json_init
+json_add_boolean enabled "$([ "$(get enabled 0)" = 1 ] && echo 1 || echo 0)"
+# Anything of ours still in the network config?
+json_add_boolean installed "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && echo 1 || echo 0)"
+# Applied: our sections are there and the last run that changed them succeeded.
+json_add_boolean applied "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && [ -f /etc/rickroll/applied.sig ] && echo 1 || echo 0)"
+json_add_boolean redirect "$([ -n "$(uci -q get firewall.rickroll_http)" ] && echo 1 || echo 0)"
+json_add_boolean web_up "$(netstat -ln 2> /dev/null | grep -q "$ip:$port " && echo 1 || echo 0)"
+
+json_add_boolean isolated "$(isolated && echo 1 || echo 0)"
+json_add_boolean blocked "$(blocked && echo 1 || echo 0)"
+
+# What netifd really has on air, whatever the config says (the committed names
+# can differ, see rotate, and a failed change can leave networks broadcasting).
+if names="$(decoy_ssids)"; then known=1; else known=0; fi
+json_add_boolean wireless_known "$known"
+json_add_array ssids
+while IFS= read -r name; do
+	[ -n "$name" ] && json_add_string "" "$name"
+done << EOF
+$names
+EOF
+json_close_array
+
+# Why the last apply / remove did not (fully) work, if it did not.
+json_add_string problem "$(cat "$STATE/problem" 2> /dev/null)"
+
+clients=0
+[ -f /tmp/dhcp.leases ] && clients="$(awk -v p="$prefix" 'index($3, p) == 1' /tmp/dhcp.leases | wc -l)"
+json_add_int clients "$clients"
+
+# The hotplug script keeps a plain counter in this file.
+visits="$(cat "$STATE/visits" 2> /dev/null)"
+case "$visits" in '' | *[!0-9]*) visits=0 ;; esac
+json_add_int visits "$visits"
+
+# "Present" means the same as for the portal: a usable video file (see render).
+real="$("$(dirname "$0")/render" --check-media "$media" 2> /dev/null | sed -n 1p)"
+json_add_string media_path "$media"
+json_add_boolean media_present "$([ -n "$real" ] && echo 1 || echo 0)"
+json_add_int media_bytes "$([ -n "$real" ] && wc -c < "$real" | tr -d ' ' || echo 0)"
+
+json_dump

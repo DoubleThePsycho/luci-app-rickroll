@@ -1,0 +1,23 @@
+#!/bin/sh
+# Test stub for /etc/init.d/<service>. Copied once per service name.
+svc="$(basename "$0")"
+echo "initd $svc $*" >> "$STUB_ROOT/calls.log"
+# STUB_FAIL_INITD="firewall cron" makes those services' commands fail.
+case " ${STUB_FAIL_INITD:-} " in *" $svc "*) exit 1 ;; esac
+case "$svc:$1" in
+opennds:start | opennds:restart)
+	mkdir -p "$STUB_ROOT/run"
+	: > "$STUB_ROOT/run/opennds"
+	;;
+opennds:stop)
+	rm -f "$STUB_ROOT/run/opennds"
+	;;
+esac
+# A network reload applies the wireless config too, and a firewall reload loads
+# the ruleset. STUB_FW_NOLOAD=1: like the real fw4 with a ruleset that does not
+# load, the reload says it succeeded but the old ruleset stays.
+case "$svc:$1" in
+network:reload) "$STUB_DIR/netsim" netifd ;;
+firewall:reload) [ "${STUB_FW_NOLOAD:-0}" = 1 ] || "$STUB_DIR/netsim" fw4 ;;
+esac
+exit 0

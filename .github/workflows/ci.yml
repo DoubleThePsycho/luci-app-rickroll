@@ -1,0 +1,134 @@
+# Tests and builds every push. A tag v<version>-r<release> (which must match
+# the Makefile) additionally creates a DRAFT release with the package and
+# its checksum; publishing it is a manual step. A tag whose release already
+# exists never touches that release.
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (${{ matrix.shell }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [bash, dash]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: LuCI view and portal page (Node)
+        run: |
+          node tests/luci-view.test.js
+          node tests/portal.test.js
+      - name: Package scripts
+        run: SH=${{ matrix.shell }} bash tests/run.sh
+
+  build:
+    name: Build the package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          value() { sed -n "s/^$1:=//p" src/Makefile; }
+          version="$(value PKG_VERSION)-r$(value PKG_RELEASE)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the Makefile (v$version)"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # This is openwrt/gh-action-sdk v11, run directly. The action cannot change where the
+      # SDK is downloaded from, and the SDK image has a mirror baked in
+      # (mirror-03.infra.openwrt.org) that now refuses the download. FILE_HOST is the image's
+      # documented setting for that; setup.sh still verifies the signature of sha256sums
+      # and the checksum of the SDK archive. Pinned: the image by digest (which fixes the
+      # SDK version, 25.12.5, aarch64_cortex-a53) and the action's entrypoint by hash.
+      # FILE_HOST is the RWTH Aachen mirror: downloads.openwrt.org sometimes serves the 250 MB SDK
+      # at about 80 KB/s (almost an hour, past this job's limit); the same checks apply to the mirror.
+      - name: Build with the OpenWrt SDK
+        env:
+          SDK_IMAGE: ghcr.io/openwrt/sdk:aarch64_cortex-a53-25.12.5@sha256:73ab0885927e296e6da08b1429c26db0be49c0f601a4104d08cb0e7e3862afbb
+          ENTRYPOINT_URL: https://raw.githubusercontent.com/openwrt/gh-action-sdk/7fc2640243284ecc44f4a9c3f749a61746ee02cb/entrypoint.sh
+          ENTRYPOINT_SHA256: e78cc3ca3ffe9a15d47096e2e9a2aa07399a22a77acdca31f4e5aef2fa0e6a9c
+        run: |
+          curl -fsSL "$ENTRYPOINT_URL" -o "$RUNNER_TEMP/entrypoint.sh"
+          echo "$ENTRYPOINT_SHA256  $RUNNER_TEMP/entrypoint.sh" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/entrypoint.sh"
+          # The action builds package/<name>/compile, so the feed must hold the package in a
+          # directory named like the package; the repository keeps it in src/.
+          mkdir "$RUNNER_TEMP/feed"
+          cp -r src "$RUNNER_TEMP/feed/luci-app-rickroll"
+          sudo chown -R 1000:1000 "$GITHUB_WORKSPACE" "$RUNNER_TEMP/feed"
+          docker run --rm \
+            --env FEEDNAME=rickroll \
+            --env PACKAGES=luci-app-rickroll \
+            --env FILE_HOST=https://ftp.halifax.rwth-aachen.de/openwrt \
+            -v "$RUNNER_TEMP/entrypoint.sh:/entrypoint.sh:ro" \
+            -v "$GITHUB_WORKSPACE:/artifacts" \
+            -v "$RUNNER_TEMP/feed:/feed" \
+            --entrypoint /entrypoint.sh \
+            "$SDK_IMAGE"
+      - name: Give the workspace back to the runner
+        if: always()
+        run: sudo chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
+      - name: Collect the package and its checksum
+        run: |
+          mkdir dist
+          file="$(find bin -name "luci-app-rickroll-$VERSION.apk" -print -quit)"
+          if [ -z "$file" ]; then
+            echo "::error::luci-app-rickroll-$VERSION.apk was not built"; exit 1
+          fi
+          cp "$file" dist/
+          cd dist
+          sha256sum -- *.apk > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - name: Verify the checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Never touch a release that exists (published or draft), e.g. after a tag was moved.
+          if gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName' \
+            | grep -qxF "$GITHUB_REF_NAME"; then
+            echo "::notice::Release $GITHUB_REF_NAME already exists; leaving it as it is."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.apk dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Install, upgrade and uninstall instructions: see the README. Verify the downloads with \`sha256sum -c SHA256SUMS\`. The package is unsigned."

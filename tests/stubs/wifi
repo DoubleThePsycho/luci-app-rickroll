@@ -1,0 +1,7 @@
+#!/bin/sh
+# Test stub for `wifi`: record the call and, on `reload`, behave like netifd
+# (see netsim), for the `ubus` stub to report. STUB_WIFI_FAIL=1 makes it fail.
+echo "wifi $*" >> "$STUB_ROOT/calls.log"
+[ "${STUB_WIFI_FAIL:-0}" = 1 ] && exit 1
+[ "$1" = reload ] || exit 0
+exec "$(dirname "$0")/netsim" netifd
